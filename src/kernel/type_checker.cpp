@@ -54,6 +54,111 @@ static expr * g_nat_shiftRight = nullptr;
 type_checker::state::state(environment const & env):
     m_env(env), m_ngen(*g_kernel_fresh) {}
 
+/* Cache across declarations. It keeps `whnf` results, types inferred without checking and successful
+   `is_def_eq` pairs, all about closed terms. None of these reads the level parameters, safety or local
+   context of the declaration being checked, so an entry depends only on the constant map and on
+   `quotInit`. A checked `add` only inserts new names, so entries stay valid on the map it returns
+   (`shared_cache_advance`). A checker on any other map, e.g. after a rollback, empties the cache.
+   Holding `m_consts` keeps the map's address from being reused. */
+static size_t g_xdecl_max = 0;
+/* A declaration whose own caches grow beyond this stops reading the shared cache and does not
+   publish into it, so that its large caches do not flush the shared one. */
+static size_t const g_xdecl_local_max = 100000;
+struct xdecl_cache {
+    struct generation {
+        expr_map<expr> m_whnf, m_infer;
+        lean::unordered_set<expr_pair, expr_pair_hash, expr_pair_eq> m_success;
+        size_t size() const { return m_whnf.size() + m_infer.size() + m_success.size(); }
+    };
+    object_ref m_consts;
+    bool m_quot_init = false;
+    /* A full new generation replaces the old one. A hit in the old one moves into the new one. */
+    generation m_gen[2];
+    void clear() { m_gen[0] = generation(); m_gen[1] = generation(); }
+};
+/* One per thread, never freed. */
+LEAN_THREAD_PTR(xdecl_cache, g_xdecl);
+
+static bool is_closed(expr const & e) { return !has_fvar(e) && !has_loose_bvars(e); }
+static object * env_consts(environment const & env) { return cnstr_get(env.raw(), 0); }
+static bool xdecl_matches(environment const & env) {
+    return g_xdecl && g_xdecl->m_consts.raw() == env_consts(env) && g_xdecl->m_quot_init == env.is_quot_initialized();
+}
+
+static optional<expr> xdecl_find(expr_map<expr> xdecl_cache::generation::* m, expr const & e) {
+    auto & g0 = g_xdecl->m_gen[0].*m;
+    auto it = g0.find(e);
+    if (it == g0.end()) {
+        auto & g1 = g_xdecl->m_gen[1].*m;
+        it = g1.find(e);
+        if (it == g1.end())
+            return none_expr();
+        g0.insert(*it);
+    }
+    return some_expr(it->second);
+}
+
+static bool xdecl_success(expr const & t, expr const & s) {
+    expr_pair p = hash(t) <= hash(s) ? mk_pair(t, s) : mk_pair(s, t);
+    expr_pair q(p.second, p.first);
+    bool both = hash(t) == hash(s);
+    auto & g0 = g_xdecl->m_gen[0].m_success;
+    if (g0.find(p) != g0.end() || (both && g0.find(q) != g0.end()))
+        return true;
+    auto & g1 = g_xdecl->m_gen[1].m_success;
+    if (g1.find(p) != g1.end() || (both && g1.find(q) != g1.end())) {
+        g0.insert(p);
+        return true;
+    }
+    return false;
+}
+
+bool type_checker::shared_cache_on() const {
+    return m_shared &&
+        m_st->m_whnf.size() + m_st->m_infer_type[1].size() + m_st->m_success.size() <= g_xdecl_local_max;
+}
+
+void type_checker::enable_shared_cache() {
+    if (g_xdecl_max == 0 || m_definition_safety != definition_safety::safe)
+        return;
+    if (!g_xdecl)
+        g_xdecl = new xdecl_cache();
+    if (!xdecl_matches(env())) {
+        g_xdecl->clear();
+        g_xdecl->m_consts = object_ref(env_consts(env()), true);
+        g_xdecl->m_quot_init = env().is_quot_initialized();
+    }
+    m_shared = true;
+}
+
+void type_checker::publish_shared_cache() {
+    if (!shared_cache_on() || !xdecl_matches(env()))
+        return;
+    auto & g = g_xdecl->m_gen[0];
+    auto copy = [](expr_map<expr> const & from, expr_map<expr> & to) {
+        for (auto const & p : from)
+            if (is_closed(p.first) && is_closed(p.second))
+                to.insert(p);
+    };
+    copy(m_st->m_whnf, g.m_whnf);
+    copy(m_st->m_infer_type[1], g.m_infer);
+    for (auto const & p : m_st->m_success)
+        if (is_closed(p.first) && is_closed(p.second))
+            g.m_success.insert(p);
+    if (g.size() > g_xdecl_max) {
+        g_xdecl->m_gen[1] = std::move(g);
+        g_xdecl->m_gen[0] = xdecl_cache::generation();
+    }
+}
+
+environment shared_cache_advance(environment const & old_env, environment const & new_env) {
+    if (xdecl_matches(old_env)) {
+        g_xdecl->m_consts = object_ref(env_consts(new_env), true);
+        g_xdecl->m_quot_init = new_env.is_quot_initialized();
+    }
+    return new_env;
+}
+
 /** \brief Make sure \c e "is" a sort, and return the corresponding sort.
     If \c e is not a sort, then the whnf procedure is invoked.
 
@@ -322,6 +427,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     auto it = m_st->m_infer_type[infer_only].find(e);
     if (it != m_st->m_infer_type[infer_only].end())
         return it->second;
+    /* inference that checks reads the declaration's level parameters and safety */
+    if (infer_only && !has_fvar(e) && shared_cache_on())
+        if (auto r = xdecl_find(&xdecl_cache::generation::m_infer, e))
+            return *r;
 
     expr r;
     switch (e.kind()) {
@@ -724,6 +833,9 @@ expr type_checker::whnf(expr const & e) {
     auto it = m_st->m_whnf.find(e);
     if (it != m_st->m_whnf.end())
         return it->second;
+    if (is_closed(e) && shared_cache_on())
+        if (auto r = xdecl_find(&xdecl_cache::generation::m_whnf, e))
+            return *r;
 
     expr t = e;
     while (true) {
@@ -972,15 +1084,16 @@ void type_checker::cache_failure(expr const & t, expr const & s) {
 }
 
 bool type_checker::succeeded_before(expr const & t, expr const & s) const {
+    bool r;
     if (hash(t) < hash(s)) {
-        return m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end();
+        r = m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end();
     } else if (hash(t) > hash(s)) {
-        return m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        r = m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
     } else {
-        return
-            m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end() ||
+        r = m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end() ||
             m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
     }
+    return r || (is_closed(t) && is_closed(s) && shared_cache_on() && xdecl_success(t, s));
 }
 
 void type_checker::cache_success(expr const & t, expr const & s) {
@@ -1330,6 +1443,8 @@ static size_t read_nat_size_env(char const * var, size_t default_value) {
 
 void initialize_type_checker() {
     g_nat_max_size = read_nat_size_env("LEAN_NAT_MAX_SIZE", LEAN_NAT_MAX_SIZE_DEFAULT);
+    /* entries per generation of the cache across declarations, 0 disables it */
+    g_xdecl_max = read_nat_size_env("LEAN_KERNEL_XDECL_CACHE", 0);
     g_kernel_fresh = new name("_kernel_fresh");
     mark_persistent(g_kernel_fresh->raw());
     g_bool_true    = new name{"Bool", "true"};

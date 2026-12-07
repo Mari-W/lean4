@@ -61,7 +61,10 @@ private:
     /* When `m_lparams != nullptr, the `check` method makes sure all level parameters
        are in `m_lparams`. */
     names const *             m_lparams;
+    /* Whether this checker reads the cache across declarations (`enable_shared_cache`). */
+    bool                      m_shared = false;
 
+    bool shared_cache_on() const;
     expr ensure_sort_core(expr e, expr const & s);
     expr whnf_core_cached(expr const & e, bool cheap_rec, bool cheap_proj, bool cache);
     expr ensure_pi_core(expr e, expr const & s);
@@ -170,7 +173,18 @@ public:
         return whnf_core(e, true, true);
     }
     optional<expr> unfold_definition(expr const & e);
+
+    /** \brief Read the cache across declarations if `LEAN_KERNEL_XDECL_CACHE` enables it.
+        Only for safe checkers on the environment that a declaration is added to. */
+    void enable_shared_cache();
+    /** \brief Copy the entries about closed terms of this checker's caches into the cache across
+        declarations. Call only after the declaration has been checked successfully. */
+    void publish_shared_cache();
 };
+
+/** \brief Keep the cache across declarations when `new_env` is the result of a checked `add` to
+    `old_env`, and return `new_env`. */
+environment shared_cache_advance(environment const & old_env, environment const & new_env);
 
 void initialize_type_checker();
 void finalize_type_checker();

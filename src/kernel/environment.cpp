@@ -183,11 +183,13 @@ environment environment::add_definition(declaration const & d, bool check) const
     } else {
         if (check) {
             type_checker checker(*this, diag.get());
+            checker.enable_shared_cache();
             check_constant_val(*this, v.to_constant_val(), checker);
             check_no_metavar_no_fvar(*this, v.get_name(), v.get_value());
             expr val_type = checker.check(v.get_value(), v.get_lparams());
             if (!checker.is_def_eq(val_type, v.get_type()))
                 throw definition_type_mismatch_exception(*this, d, val_type);
+            checker.publish_shared_cache();
         }
         return diag.update(add(constant_info(d)));
     }
@@ -198,6 +200,7 @@ environment environment::add_theorem(declaration const & d, bool check) const {
     theorem_val const & v = d.to_theorem_val();
     if (check) {
         type_checker checker(*this, diag.get());
+        checker.enable_shared_cache();
         sharecommon_persistent_fn share;
         expr val(share(v.get_value().raw()));
         expr type(share(v.get_type().raw()));
@@ -208,6 +211,7 @@ environment environment::add_theorem(declaration const & d, bool check) const {
         expr val_type = checker.check(val, v.get_lparams());
         if (!checker.is_def_eq(val_type, type))
             throw definition_type_mismatch_exception(*this, d, val_type);
+        checker.publish_shared_cache();
     }
     return diag.update(add(constant_info(d)));
 }
@@ -217,11 +221,13 @@ environment environment::add_opaque(declaration const & d, bool check) const {
     opaque_val const & v = d.to_opaque_val();
     if (check) {
         type_checker checker(*this, diag.get());
+        checker.enable_shared_cache();
         check_constant_val(*this, v.to_constant_val(), checker);
         check_no_metavar_no_fvar(*this, v.get_name(), v.get_value());
         expr val_type = checker.check(v.get_value(), v.get_lparams());
         if (!checker.is_def_eq(val_type, v.get_type()))
             throw definition_type_mismatch_exception(*this, d, val_type);
+        checker.publish_shared_cache();
     }
     return diag.update(add(constant_info(d)));
 }
@@ -273,17 +279,22 @@ environment environment::add_mutual(declaration const & d, bool check) const {
 }
 
 environment environment::add(declaration const & d, bool check) const {
-    switch (d.kind()) {
-    case declaration_kind::Axiom:            return add_axiom(d, check);
-    case declaration_kind::Definition:       return add_definition(d, check);
-    case declaration_kind::Theorem:          return add_theorem(d, check);
-    case declaration_kind::Opaque:           return add_opaque(d, check);
-    case declaration_kind::MutualDefinition: return add_mutual(d, check);
-    case declaration_kind::Quot:             return add_quot();
-    case declaration_kind::Inductive:        return add_inductive(d);
-    }
-    lean_unreachable();
+    auto add_kind = [&]() -> environment {
+        switch (d.kind()) {
+        case declaration_kind::Axiom:            return add_axiom(d, check);
+        case declaration_kind::Definition:       return add_definition(d, check);
+        case declaration_kind::Theorem:          return add_theorem(d, check);
+        case declaration_kind::Opaque:           return add_opaque(d, check);
+        case declaration_kind::MutualDefinition: return add_mutual(d, check);
+        case declaration_kind::Quot:             return add_quot();
+        case declaration_kind::Inductive:        return add_inductive(d);
+        }
+        lean_unreachable();
+    };
+    /* Without checks `add` may replace an existing constant, which invalidates the cache. */
+    return check ? shared_cache_advance(*this, add_kind()) : add_kind();
 }
+
 /*
 addDeclCore (env : Environment) (maxHeartbeats : USize) (maxRecDepth : USize) (decl : @& Declaration)
   (cancelTk? : @& Option IO.CancelToken) : Except Kernel.Exception Environment
