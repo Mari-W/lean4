@@ -308,6 +308,9 @@ class kernel_evaluator {
     std::unordered_set<expr, expr_hash>          m_failed;
     std::unordered_map<lean_object *, centry *>  m_consts_ptr;
     std::vector<expr>                            m_keep;
+    static constexpr size_t                      m_dcache_size = 1u << 14;
+    std::vector<lean_object *>                   m_dcache_key = std::vector<lean_object *>(m_dcache_size, nullptr);
+    std::vector<centry *>                        m_dcache_val = std::vector<centry *>(m_dcache_size, nullptr);
     std::unordered_map<memo_key, vref, memo_hash, memo_eq> m_memo;
     unsigned long                                m_memo_hit = 0, m_memo_miss = 0;
     vref                                         m_true_v, m_false_v;
@@ -361,6 +364,15 @@ public:
 
     /* ---- constants ---- */
     centry * get_centry(expr const & c) {
+        /* a direct-mapped cache in front of the pointer map */
+        size_t slot = (reinterpret_cast<size_t>(c.raw()) >> 4) & (m_dcache_size - 1);
+        if (m_dcache_key[slot] == c.raw()) return m_dcache_val[slot];
+        centry * r = get_centry_slow(c);
+        m_dcache_key[slot] = c.raw();
+        m_dcache_val[slot] = r;
+        return r;
+    }
+    centry * get_centry_slow(expr const & c) {
         auto pit = m_consts_ptr.find(c.raw());
         if (pit != m_consts_ptr.end()) return pit->second;
         centry * r = get_centry_core(c);
