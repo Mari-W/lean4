@@ -27,6 +27,13 @@ Author: Leonardo de Moura
 
 namespace lean {
 struct args_budget_exception { uint64_t m_deadline; };
+static uint64_t args_prepass_budget() {
+    static uint64_t b = [] {
+        char const * p = getenv("LEAN_KERNEL_ARGS_PREPASS_BUDGET");
+        return p ? static_cast<uint64_t>(strtoull(p, nullptr, 10)) : 0;
+    }();
+    return b;
+}
 static inline unsigned approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
 
 static uint64_t args_budget() {
@@ -1427,12 +1434,29 @@ bool type_checker::is_def_eq_args_shallow_first(expr const & t, expr const & s) 
     }
     buffer<bool> done;
     done.resize(ts.size(), false);
-    for (unsigned i = ts.size(); i-- > 0;) {
-        if (!is_eqp(ts[i], ss[i]) && approx_depth(ts[i]) <= d && approx_depth(ss[i]) <= d) {
-            if (!is_def_eq(ts[i], ss[i]))
-                return false;
-            done[i] = true;
+    uint64_t b = args_prepass_budget();
+    uint64_t mine = b ? get_num_heartbeats() + b : UINT64_MAX;
+    if (mine >= g_args_deadline) {
+        b = 0;
+        mine = UINT64_MAX;
+    }
+    try {
+        /* With `LEAN_KERNEL_ARGS_PREPASS_BUDGET=<n>` the shallow pairs together get `n` heartbeats. When they run out,
+           the comparison starts again in the original order, last to first over all pairs. */
+        flet<uint64_t> set(g_args_deadline, b ? mine : g_args_deadline);
+        for (unsigned i = ts.size(); i-- > 0;) {
+            if (!is_eqp(ts[i], ss[i]) && approx_depth(ts[i]) <= d && approx_depth(ss[i]) <= d) {
+                if (!is_def_eq(ts[i], ss[i]))
+                    return false;
+                done[i] = true;
+            }
         }
+    } catch (args_budget_exception & ex) {
+        if (!b || ex.m_deadline != mine)
+            throw;
+        if (FILE * f = args_budget_log())
+            fprintf(f, "prepass\t%s\n", (sstream() << const_name(get_app_fn(t))).str().c_str());
+        return is_def_eq_args(t, s);
     }
     for (unsigned i = ts.size(); i-- > 0;) {
         if (!done[i] && !is_def_eq(ts[i], ss[i]))
