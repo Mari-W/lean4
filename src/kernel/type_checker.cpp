@@ -23,6 +23,7 @@ Author: Leonardo de Moura
 #include "kernel/for_each_fn.h"
 #include "kernel/quot.h"
 #include "kernel/inductive.h"
+#include "kernel/kernel_eval.h"
 
 namespace lean {
 static name * g_kernel_fresh = nullptr;
@@ -1712,6 +1713,27 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
     lbool r = quick_is_def_eq(t, s);
     if (r != l_undef) return r == l_true;
 
+    /* `LEAN_KERNEL_EVAL`: a closed term compared with a `Bool` constructor or a `Nat` literal is
+       evaluated by the environment machine of kernel_eval.cpp. Its value is a reduct of the term, so
+       equal values decide the conversion. Otherwise the lazy checker below runs as before. */
+    if (kernel_eval_mode() != 0) {
+        auto is_target = [](expr const & x) {
+            return is_nat_lit(x) || is_constant(x, *g_bool_true) || (is_constant(x) && const_name(x) == name{"Bool", "false"});
+        };
+        auto is_source = [](expr const & x) { return (is_app(x) || is_constant(x)) && is_closed(x); };
+        expr const * src = nullptr;
+        expr const * tgt = nullptr;
+        if (is_target(s) && is_source(t)) { src = &t; tgt = &s; }
+        else if (is_target(t) && is_source(s)) { src = &s; tgt = &t; }
+        if (src) {
+            if (optional<expr> v = kernel_eval_value(*this, *src)) {
+                if (*v == *tgt)
+                    return true;
+                kernel_eval_note_mismatch(*this);
+            }
+        }
+    }
+
     // Very basic support for proofs by reflection. If `t` has no free variables and `s` is `Bool.true`,
     // we fully reduce `t` and check whether result is `s`.
     // This code path is taken in particular when using the `decide` tactic, which produces
@@ -1810,6 +1832,8 @@ type_checker::type_checker(environment const & env, local_ctx const & lctx, diag
 }
 
 type_checker::~type_checker() {
+    if (kernel_eval_mode() != 0)
+        kernel_eval_release(this);
     if (m_st_owner)
         delete m_st;
 }

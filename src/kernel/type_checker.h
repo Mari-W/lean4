@@ -22,6 +22,7 @@ namespace lean {
 /** \brief Lean Type Checker. It can also be used to infer types, check whether a
     type \c A is convertible to a type \c B, etc. */
 class type_checker {
+    friend class kernel_evaluator;
 public:
     class state {
         typedef expr_map<expr> infer_cache;

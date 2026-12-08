@@ -12,6 +12,7 @@ add_library(
   declaration.cpp
   environment.cpp
   type_checker.cpp
+  kernel_eval.cpp
   init_module.cpp
   quot.cpp
   inductive.cpp
