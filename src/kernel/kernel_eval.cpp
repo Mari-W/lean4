@@ -980,10 +980,28 @@ public:
                 fields.assign(c->m_args.end() - nf, c->m_args.end());
             } else if (rv.is_k()) {
                 /* a proof the evaluator cannot take apart: K by read-back terms, at bounded size */
-                if (!k_reduces(ce, rv, args)) throw eval_abort{"rec stuck"};
+                if (!k_reduces(ce, rv, args)) {
+                    if (kernel_eval_stats() >= 2) {
+                        std::ostringstream o;
+                        o << "K stuck " << const_name(ce->m_const) << " on ";
+                        if (major.tag() == vtag::Pap) o << const_name(static_cast<pap_v *>(major.get())->m_c->m_const);
+                        else o << "tag" << static_cast<int>(major.tag());
+                        o << " idx " << readback(args[rv.get_major_idx() - 1]) << " par " << readback(args[1]);
+                        std::string w = o.str(); if (w.size() > 300) w.resize(300);
+                        m_why[w]++;
+                    }
+                    throw eval_abort{"rec stuck"};
+                }
                 m_kred++;
                 found = true;
             } else {
+                if (kernel_eval_stats() >= 2) {
+                    std::ostringstream o;
+                    o << "rec stuck " << const_name(ce->m_const) << " on ";
+                    if (major.tag() == vtag::Pap) o << const_name(static_cast<pap_v *>(major.get())->m_c->m_const);
+                    else o << "tag" << static_cast<int>(major.tag());
+                    m_why[o.str()]++;
+                }
                 throw eval_abort{"rec stuck"};
             }
             if (!found) {
