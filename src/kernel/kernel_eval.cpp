@@ -228,6 +228,8 @@ struct centry {
     vref                       m_atom;
     /* memo and sharing statistics; either is switched off for this head when it rarely hits */
     unsigned long              m_memo_hits = 0, m_memo_misses = 0, m_cse_hits = 0, m_cse_misses = 0;
+    /* machine steps spent computing the memo's misses */
+    unsigned long              m_memo_cost = 0;
     bool                       m_cse_off = false;
     /* `Rec` of a K-like family: for each index, the parameter its constructor's type puts there */
     uint8_t                    m_kmap_state = 0;
@@ -311,11 +313,12 @@ class kernel_evaluator {
     std::unordered_set<expr, expr_hash>          m_failed;
     std::unordered_map<lean_object *, centry *>  m_consts_ptr;
     std::vector<expr>                            m_keep;
+    std::unordered_map<lean_object *, vref>      m_closed_lams;
     static constexpr size_t                      m_dcache_size = 1u << 14;
     std::vector<lean_object *>                   m_dcache_key = std::vector<lean_object *>(m_dcache_size, nullptr);
     std::vector<centry *>                        m_dcache_val = std::vector<centry *>(m_dcache_size, nullptr);
     std::unordered_map<memo_key, vref, memo_hash, memo_eq> m_memo;
-    unsigned long                                m_memo_hit = 0, m_memo_miss = 0;
+    unsigned long                                m_memo_hit = 0, m_memo_miss = 0, m_steps = 0;
     vref                                         m_true_v, m_false_v;
     size_t                                       m_rb_budget = 0;
     std::unordered_map<cse_key, vref, cse_hash, cse_eq> m_cse;
@@ -348,6 +351,7 @@ public:
         }
         m_memo.clear();
         m_cse.clear();
+        m_closed_lams.clear();
         m_true_v = vref(); m_false_v = vref();
         m_consts_clear();
     }
@@ -517,10 +521,15 @@ public:
             return it->second;
         }
         m_memo_miss++;
-        if (++ce->m_memo_misses > 256 && ce->m_memo_hits * 4 < ce->m_memo_misses) ce->m_memo = 0;
         std::vector<vref> sub(k.m_vals.rbegin(), k.m_vals.rend());
         st.resize(st.size() - n);
+        unsigned long s0 = m_steps;
         vref v = apply_value(force(ce->m_value), sub);
+        ce->m_memo_cost += m_steps - s0;
+        /* a head that rarely hits and is cheap to recompute is not memoized any more */
+        if (++ce->m_memo_misses > 256 && ce->m_memo_hits * 4 < ce->m_memo_misses &&
+            ce->m_memo_cost < 200 * ce->m_memo_misses)
+            ce->m_memo = 0;
         if (m_memo.size() < 4000000) m_memo.emplace(std::move(k), v);
         return v;
     }
@@ -639,7 +648,16 @@ public:
         switch (a.kind()) {
         case expr_kind::BVar: return lookup(env, bvar_idx(a));
         case expr_kind::Lit:  return lit_value_of(a);
-        case expr_kind::Lambda: return vref(new clos_v(a, env));
+        case expr_kind::Lambda: {
+            if (has_loose_bvars(a)) return vref(new clos_v(a, env));
+            /* a closed λ is one closure, so the memo meets the same function again */
+            auto it = m_closed_lams.find(a.raw());
+            if (it != m_closed_lams.end()) return it->second;
+            vref c(new clos_v(a, vref()));
+            m_keep.push_back(a);
+            m_closed_lams.insert(mk_pair(a.raw(), c));
+            return c;
+        }
         case expr_kind::Sort: case expr_kind::Pi: return vref(new delayed_v(a, env));
         case expr_kind::Const: {
             centry * ce = get_centry(a);
@@ -703,6 +721,7 @@ public:
     vref run(expr e, vref env, std::vector<vref> & st) {
         check_system("kernel evaluator", true);
         while (true) {
+            m_steps++;
             switch (e.kind()) {
             case expr_kind::App: {
                 expr const * it = &e;
