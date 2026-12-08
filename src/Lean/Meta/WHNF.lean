@@ -655,6 +655,21 @@ private def matchRewriteLevels (rule : RewriteRuleInfo) (ps ls : List Level) :
     | _ => modify fun s => { s with checks := s.checks.push (p, l) }
   return true
 
+/--
+The literal `a` in the form that a pattern or key with head `c` can meet, as in the kernel: a `Nat`
+literal as `Nat.zero` or `Nat.succ` of a literal, a string literal as `String.ofList` of its
+characters. Otherwise `a` itself.
+-/
+private def literalInPatternForm (c : Name) (a : Expr) : Expr :=
+  match a with
+  | .lit (.natVal v) =>
+    if c == ``Nat.zero || c == ``Nat.succ then
+      if v == 0 then mkConst ``Nat.zero else mkApp (mkConst ``Nat.succ) (mkRawNatLit (v - 1))
+    else a
+  | .lit (.strVal v) =>
+    if c == ``String.ofList then mkApp (mkConst ``String.ofList) (toExpr v.toList) else a
+  | _ => a
+
 mutual
 private partial def matchRewriteApp (rule : RewriteRuleInfo) (p t : Expr) :
     StateT RewriteMatch MetaM Bool := do
@@ -682,7 +697,10 @@ private partial def matchRewritePattern (rule : RewriteRuleInfo) (p t : Expr) :
     return true
   set s₀
   if s₀.syntactic then
-    return false
+    let .const c _ := p.getAppFn | return false
+    unless t.isLit do return false
+    let t' := literalInPatternForm c t
+    return t' != t && (← matchRewriteApp rule p t')
   let t' ← (← whnf t).toCtorIfLit
   if t' == t then
     return false
@@ -763,22 +781,18 @@ private def isConstructorForm (env : Environment) (e : Expr) : Bool :=
 
 /--
 The key test of a rule with key constant `c` on the argument `a` at its key position. A `Nat` literal
-meets the keys `Nat.zero` and `Nat.succ` in constructor form, which is returned with the verdict.
+meets the keys `Nat.zero` and `Nat.succ` in constructor form, a string literal the key
+`String.ofList`, and that form is returned with the verdict.
 -/
 private def rewriteKeyMatches (c : Name) (a : Expr) : Bool × Expr :=
-  let a := match a with
-    | .lit (.natVal v) =>
-      if c == ``Nat.zero || c == ``Nat.succ then
-        if v == 0 then mkConst ``Nat.zero else mkApp (mkConst ``Nat.succ) (mkRawNatLit (v - 1))
-      else a
-    | _ => a
+  let a := literalInPatternForm c a
   (a.getAppFn.isConstOf c, a)
 
 /--
 Fires a rule marked `@[rewrite ↓]` on `e`, whose head the caller is about to unfold, as the kernel's
 `reduce_before_delta` does: one test without such rules, one lookup for a head without them, and a
 comparison of the argument at each rule's key position (`RewriteRule.keyArg`) before any matching.
-When the key is a constructor and the argument is not in constructor form yet, the argument is
+When the key is a constructor or `String.ofList` and the argument is not in constructor form yet, the argument is
 reduced to weak head normal form first and stays reduced for matching, which unfolding the head
 would do anyway. Otherwise these rules match without reducing any argument.
 -/
@@ -803,7 +817,7 @@ def reduceRewriteBeforeDelta? (e : Expr) : MetaM (Option Expr) := do
     if ok then
       hits := hits.push r
       continue
-    unless (env.find? r.keyConst matches some (.ctorInfo _)) do continue
+    unless r.keyConst == ``String.ofList || (env.find? r.keyConst matches some (.ctorInfo _)) do continue
     if isConstructorForm env a then continue
     let (ok, a) := rewriteKeyMatches r.keyConst (← whnf a)
     args := args.set! p a

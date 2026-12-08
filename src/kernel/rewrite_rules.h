@@ -58,8 +58,8 @@ struct rewrite_head {
 struct rewrite_pre_group {
     unsigned                  m_pos;
     name                      m_const;
-    /* `m_const` is a constructor: an argument at `m_pos` that is not in constructor form is reduced
-       to whnf before the key test. */
+    /* `m_const` is a constructor or `String.ofList`, the constructor form of a string literal: an
+       argument at `m_pos` that is not in constructor form is reduced to whnf before the key test. */
     bool                      m_ctor;
     std::vector<rewrite_rule> m_rules;
 };

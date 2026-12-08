@@ -584,8 +584,24 @@ bool type_checker::match_rewrite_app(rewrite_rule const & rule, expr const & p, 
     return true;
 }
 
+/* The literal `a` in the form that a pattern or key with head `c` can meet: a `Nat` literal as
+   `Nat.zero` or `Nat.succ` of a literal, a string literal as `String.ofList` of its characters.
+   Otherwise `a` itself. */
+static expr literal_in_pattern_form(name const & c, expr const & a) {
+    /* never freed: a destructor at exit would release Lean objects after the runtime has shut down */
+    static name const * nat_zero = new name{"Nat", "zero"};
+    static name const * nat_succ = new name{"Nat", "succ"};
+    static name const * string_of_list = new name{"String", "ofList"};
+    if (is_nat_lit(a) && (c == *nat_zero || c == *nat_succ))
+        return nat_lit_to_constructor(a);
+    if (is_string_lit(a) && c == *string_of_list)
+        return string_lit_to_constructor(a);
+    return a;
+}
+
 /* Match the pattern `p` against `t`. A failed syntactic match of a constant pattern is retried once
-   on the weak head normal form of `t`, with literals turned into constructor applications. */
+   on the weak head normal form of `t`, with literals turned into constructor applications. Matching
+   only syntactically, it is retried on a literal `t` in the form of the pattern's head. */
 bool type_checker::match_rewrite_pattern(rewrite_rule const & rule, expr const & p, expr const & t, buffer<expr> & subst,
                                          buffer<optional<level>> & lsubst, buffer<std::pair<level, level>> & lchecks) {
     if (is_bvar(p)) {
@@ -601,10 +617,15 @@ bool type_checker::match_rewrite_pattern(rewrite_rule const & rule, expr const &
     unsigned nchecks0 = lchecks.size();
     if (match_rewrite_app(rule, p, t, subst, lsubst, lchecks))
         return true;
-    if (m_rewrite_syntactic)
-        return false;
     lsubst = lsubst0;
     lchecks.shrink(nchecks0);
+    if (m_rewrite_syntactic) {
+        expr const & pf = get_app_fn(p);
+        if (!is_lit(t) || !is_constant(pf))
+            return false;
+        expr t2 = literal_in_pattern_form(const_name(pf), t);
+        return !is_eqp(t2, t) && match_rewrite_app(rule, p, t2, subst, lsubst, lchecks);
+    }
     expr t2 = whnf(t);
     if (is_nat_lit(t2))
         t2 = nat_lit_to_constructor(t2);
@@ -786,13 +807,10 @@ static bool is_constructor_form(environment const & env, expr const & e) {
 }
 
 /* The key test of group `g` on the argument `a` at its key position. A `Nat` literal meets the keys
-   `Nat.zero` and `Nat.succ` in constructor form. */
+   `Nat.zero` and `Nat.succ` in constructor form, a string literal the key `String.ofList`. */
 static bool key_matches(rewrite_pre_group const & g, expr & a) {
-    /* never freed: a destructor at exit would release Lean objects after the runtime has shut down */
-    static name const * nat_zero = new name{"Nat", "zero"};
-    static name const * nat_succ = new name{"Nat", "succ"};
-    if (is_nat_lit(a) && (g.m_const == *nat_zero || g.m_const == *nat_succ))
-        a = nat_lit_to_constructor(a);
+    if (is_lit(a))
+        a = literal_in_pattern_form(g.m_const, a);
     expr const & h = get_app_fn(a);
     return is_constant(h) && const_name(h) == g.m_const;
 }
@@ -800,7 +818,7 @@ static bool key_matches(rewrite_pre_group const & g, expr & a) {
 /* Fire a rule marked `@[rewrite ↓]` on `e`, whose head is about to be unfolded. A rule set without such
    rules costs one test, and a head without them one hash lookup. A head with them groups its rules by
    key, so a term whose argument at the key position has another head constant costs one comparison
-   per group. When the key is a constructor and the argument is not in constructor form yet, the
+   per group. When the key is a constructor or `String.ofList` and the argument is not in constructor form yet, the
    argument is reduced to whnf first and stays reduced for matching, which unfolding the head would
    do anyway. Otherwise these rules match syntactically. The rules of a head that does not unfold
    fire in `whnf_core` already, all of them in priority order. */
