@@ -58,6 +58,16 @@ static bool kernel_eval_cse() {
     return on;
 }
 
+/* `LEAN_KERNEL_EVAL_MEMO_COST=n`: a head whose misses cost n machine steps or more on average keeps its memo
+   even when it rarely hits. Unset, every rarely hitting head loses it. */
+static unsigned long kernel_eval_memo_cost() {
+    static unsigned long const n = [] {
+        char const * s = getenv("LEAN_KERNEL_EVAL_MEMO_COST");
+        return s ? static_cast<unsigned long>(atol(s)) : ~0ul;
+    }();
+    return n;
+}
+
 static unsigned kernel_eval_stats() {
     static unsigned const m = [] {
         char const * s = getenv("LEAN_KERNEL_EVAL_STATS");
@@ -528,7 +538,7 @@ public:
         ce->m_memo_cost += m_steps - s0;
         /* a head that rarely hits and is cheap to recompute is not memoized any more */
         if (++ce->m_memo_misses > 256 && ce->m_memo_hits * 4 < ce->m_memo_misses &&
-            ce->m_memo_cost < 200 * ce->m_memo_misses)
+            ce->m_memo_cost < kernel_eval_memo_cost() * ce->m_memo_misses)
             ce->m_memo = 0;
         if (m_memo.size() < 4000000) m_memo.emplace(std::move(k), v);
         return v;
