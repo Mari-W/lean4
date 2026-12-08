@@ -229,6 +229,9 @@ struct centry {
     /* memo and sharing statistics; either is switched off for this head when it rarely hits */
     unsigned long              m_memo_hits = 0, m_memo_misses = 0, m_cse_hits = 0, m_cse_misses = 0;
     bool                       m_cse_off = false;
+    /* `Rec` of a K-like family: for each index, the parameter its constructor's type puts there */
+    uint8_t                    m_kmap_state = 0;
+    std::vector<unsigned>      m_kmap;
 };
 static inline size_t mix_hash(size_t h, size_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -314,6 +317,7 @@ class kernel_evaluator {
     std::unordered_map<memo_key, vref, memo_hash, memo_eq> m_memo;
     unsigned long                                m_memo_hit = 0, m_memo_miss = 0;
     vref                                         m_true_v, m_false_v;
+    size_t                                       m_rb_budget = 0;
     std::unordered_map<cse_key, vref, cse_hash, cse_eq> m_cse;
     unsigned long                                m_cse_hit = 0;
     expr                                         m_nat_zero, m_nat_succ, m_bool_true, m_bool_false;
@@ -951,7 +955,7 @@ public:
         unsigned rule_idx = 0;
         std::vector<vref> fields;
         bool found = false;
-        if (rv.is_k() && k_reduces(ce, rv, args)) {
+        if (rv.is_k() && k_reduces_cheap(ce, rv, args)) {
             m_kred++;
             found = true;
         }
@@ -974,18 +978,25 @@ public:
                 unsigned nf = c->m_c->m_nfields;
                 if (c->m_args.size() < nf) throw eval_abort{"rec partial ctor"};
                 fields.assign(c->m_args.end() - nf, c->m_args.end());
+            } else if (rv.is_k()) {
+                /* a proof the evaluator cannot take apart: K by read-back terms, at bounded size */
+                if (!k_reduces(ce, rv, args)) throw eval_abort{"rec stuck"};
+                m_kred++;
+                found = true;
             } else {
                 throw eval_abort{"rec stuck"};
             }
-            unsigned i = 0;
-            for (recursor_rule const & r : rv.get_rules()) {
-                if (r.get_cnstr() == cname) { rule_idx = i; found = true; break; }
-                i++;
+            if (!found) {
+                unsigned i = 0;
+                for (recursor_rule const & r : rv.get_rules()) {
+                    if (r.get_cnstr() == cname) { rule_idx = i; found = true; break; }
+                    i++;
+                }
+                if (!found) throw eval_abort{"rec rule"};
+                unsigned nf = 0, j = 0;
+                for (recursor_rule const & r : rv.get_rules()) { if (j == rule_idx) nf = r.get_nfields(); j++; }
+                if (nf != fields.size()) throw eval_abort{"rec fields"};
             }
-            if (!found) throw eval_abort{"rec rule"};
-            unsigned nf = 0, j = 0;
-            for (recursor_rule const & r : rv.get_rules()) { if (j == rule_idx) nf = r.get_nfields(); j++; }
-            if (nf != fields.size()) throw eval_abort{"rec fields"};
         }
         /* extra arguments after the major premise stay on `st`; they are already there or in `args` */
         push_back_args(st, args, major_idx + 1, args.size());
@@ -994,9 +1005,41 @@ public:
         return apply_value(force(ce->m_rec_rhs[rule_idx]), st);
     }
 
+    /* K without read-back: every index of the constructor's type is one of its parameters, and the
+       recursor's index argument is the same object as that parameter argument or an equal literal. */
+    bool k_reduces_cheap(centry * ce, recursor_val const & rv, std::vector<vref> const & args) {
+        if (ce->m_kmap_state == 0) {
+            ce->m_kmap_state = 2;
+            name const & cn = head(rv.get_rules()).get_cnstr();
+            constant_info ci = env().get(cn);
+            expr ty = ci.get_type();
+            unsigned np = rv.get_nparams();
+            for (unsigned i = 0; i < np && is_pi(ty); i++) ty = binding_body(ty);
+            buffer<expr> targs;
+            get_app_args(ty, targs);
+            unsigned ni = rv.get_nindices();
+            if (!is_pi(ty) && targs.size() >= ni) {
+                bool ok = true;
+                for (unsigned j = 0; j < ni && ok; j++) {
+                    expr const & a = targs[targs.size() - ni + j];
+                    if (is_bvar(a) && bvar_idx(a).is_small() && bvar_idx(a).get_small_value() < np)
+                        ce->m_kmap.push_back(np - 1 - bvar_idx(a).get_small_value());
+                    else ok = false;
+                }
+                if (ok) ce->m_kmap_state = 1;
+            }
+        }
+        if (ce->m_kmap_state != 1) return false;
+        unsigned first = rv.get_major_idx() - rv.get_nindices();
+        for (unsigned j = 0; j < ce->m_kmap.size(); j++)
+            if (!val_eq(args[first + j].get(), args[ce->m_kmap[j]].get())) return false;
+        return true;
+    }
+
     /* K-like reduction as in `to_cnstr_when_K`: the major premise's indices, taken from the
        recursor's own index arguments, are those of its only constructor at the parameters. */
     bool k_reduces(centry * ce, recursor_val const & rv, std::vector<vref> const & args) {
+        m_rb_budget = 100000;
         name const & cn = head(rv.get_rules()).get_cnstr();
         constant_info ci = env().get(cn);
         levels ls = const_levels(ce->m_const);
@@ -1107,6 +1150,8 @@ public:
     }
 
     expr readback(vref const & x) {
+        if (m_rb_budget == 0) throw eval_abort{"readback size"};
+        m_rb_budget--;
         switch (x.tag()) {
         case vtag::Thunk: {
             thunk_v * t = static_cast<thunk_v *>(x.get());
