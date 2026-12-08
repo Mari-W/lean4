@@ -3,8 +3,8 @@ import Lean
 String literals meet rule patterns. A rule marked `@[rewrite ↓]` whose key is `String.ofList`
 matches a string literal as `String.ofList` of its characters, also where the key argument reduces
 to a literal, and a literal at any other position of a pattern meets a `String.ofList` (or `Nat.zero`,
-`Nat.succ`) pattern in that form. Each case is shown by the weak head normal form that the
-elaborator (`whnf`) and the kernel (`Kernel.whnf`) compute with and without the rule.
+`Nat.succ`) pattern in that form. Each case shows whether the rule changes the weak head normal
+form that the elaborator (`whnf`) and the kernel (`Kernel.whnf`) compute.
 -/
 namespace RewriteRulesStringLitTest
 open Lean Meta
@@ -12,14 +12,19 @@ open Lean Meta
 def withRules (rules : Array Name) (x : MetaM α) : MetaM α :=
   withReader (fun ctx => { ctx with rewriteSet? := some rules }) x
 
-/-- The whnf of `e` without and with the rules, by the elaborator and by the kernel. -/
+/-- Whether the rules change the whnf of `e` in the elaborator and in the kernel, and the
+elaborator's whnf with the rules where they do. -/
 def both (rules : Array Name) (e : Expr) : MetaM Unit := do
   let env ← getEnv
-  let k (rs : Array Name) : MetaM Expr := match Kernel.whnf env {} e rs with
+  let k (rs : Array Name) : MetaM Expr := do
+    match Kernel.whnf env {} e rs with
     | .ok r => pure r
     | .error ex => throwError "kernel: {← ex.toMessageData {} |>.toString}"
-  logInfo m!"elab: {← withRules #[] (whnf e)} / {← withRules rules (whnf e)}\n\
-    kernel: {← k #[]} / {← k rules}"
+  let e₀ ← withRules #[] (whnf e)
+  let e₁ ← withRules rules (whnf e)
+  let fires := e₀ != e₁
+  logInfo m!"elab fires: {fires}, kernel fires: {(← k #[]) != (← k rules)}\
+    {if fires then m!", {e₁}" else m!""}"
 
 /-! ## The key `String.ofList` meets a literal -/
 
@@ -28,8 +33,7 @@ def toList' (s : String) : List Char := s.toList ++ []
   simp [toList']
 
 /--
-info: elab: "ab".toList ++ [] / ['a', 'b']
-kernel: "ab".toList ++ [] / ['a', 'b']
+info: elab fires: true, kernel fires: true, ['a', 'b']
 -/
 #guard_msgs in
 run_meta both #[``toList'_ofList] (mkApp (mkConst ``toList') (mkStrLit "ab"))
@@ -38,16 +42,14 @@ run_meta both #[``toList'_ofList] (mkApp (mkConst ``toList') (mkStrLit "ab"))
 def s : String := "ab"
 
 /--
-info: elab: s.toList ++ [] / ['a', 'b']
-kernel: s.toList ++ [] / ['a', 'b']
+info: elab fires: true, kernel fires: true, ['a', 'b']
 -/
 #guard_msgs in
 run_meta both #[``toList'_ofList] (mkApp (mkConst ``toList') (mkConst ``s))
 
 -- an argument that reduces to the constructor `String.ofByteArray` meets no rule
 /--
-info: elab: ("a" ++ "b").toList ++ [] / ("a" ++ "b").toList ++ []
-kernel: ("a" ++ "b").toList ++ [] / ("a" ++ "b").toList ++ []
+info: elab fires: false, kernel fires: false
 -/
 #guard_msgs in
 run_meta both #[``toList'_ofList] (← mkAppM ``toList' #[← mkAppM ``HAppend.hAppend #[mkStrLit "a", mkStrLit "b"]])
@@ -60,16 +62,14 @@ def firstTwo (s : String) : List Char := s.toList.take 2
   simp [firstTwo]
 
 /--
-info: elab: List.take 2 "abc".toList / ['a', 'b']
-kernel: List.take 2 "abc".toList / ['a', 'b']
+info: elab fires: true, kernel fires: true, ['a', 'b']
 -/
 #guard_msgs in
 run_meta both #[``firstTwo_cons] (mkApp (mkConst ``firstTwo) (mkStrLit "abc"))
 
 -- the empty literal is `String.ofList []` and meets no `List.cons` pattern
 /--
-info: elab: List.take 2 "".toList / List.take 2 "".toList
-kernel: List.take 2 "".toList / List.take 2 "".toList
+info: elab fires: false, kernel fires: false
 -/
 #guard_msgs in
 run_meta both #[``firstTwo_cons] (mkApp (mkConst ``firstTwo) (mkStrLit ""))
@@ -80,8 +80,7 @@ def cat (a b : String) : List Char := (a ++ b).toList
   simp [cat]
 
 /--
-info: elab: ("a" ++ "b").toList / ['a'] ++ ['b']
-kernel: ("a" ++ "b").toList / ['a'] ++ ['b']
+info: elab fires: true, kernel fires: true, 'a' :: [].append ['b']
 -/
 #guard_msgs in
 run_meta both #[``cat_ofList] (mkApp2 (mkConst ``cat) (mkStrLit "a") (mkStrLit "b"))
@@ -91,8 +90,7 @@ def drop2 (n : Nat) : List Nat := [n - 2]
 @[rewrite ↓] theorem drop2_succ (n : Nat) : drop2 n.succ.succ = [n] := by simp [drop2]
 
 /--
-info: elab: [5 - 2] / [3]
-kernel: [5 - 2] / [3]
+info: elab fires: true, kernel fires: true, [3]
 -/
 #guard_msgs in
 run_meta both #[``drop2_succ] (mkApp (mkConst ``drop2) (mkRawNatLit 5))
