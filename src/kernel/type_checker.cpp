@@ -27,6 +27,7 @@ Author: Leonardo de Moura
 
 namespace lean {
 struct args_budget_exception { uint64_t m_deadline; };
+static inline unsigned approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
 
 static uint64_t args_budget() {
     static uint64_t b = [] {
@@ -1383,7 +1384,24 @@ static unsigned args_shallow() {
     return d;
 }
 
-static inline unsigned approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
+
+/* E15 experiment: `LEAN_KERNEL_ARGS_SMALL_HEAD=<k>` skips the argument comparison of the lazy delta step when the
+   body of the head's definition (below its lambdas) has approximate depth at most `k`, and unfolds at once. */
+static unsigned args_small_head() {
+    static unsigned k = [] {
+        char const * p = getenv("LEAN_KERNEL_ARGS_SMALL_HEAD");
+        return p ? static_cast<unsigned>(atoi(p)) : 0u;
+    }();
+    return k;
+}
+
+static bool small_head(constant_info const & info) {
+    unsigned k = args_small_head();
+    if (k == 0 || !info.has_value()) return false;
+    expr v = info.get_value();
+    while (is_lambda(v)) v = binding_body(v);
+    return approx_depth(v) <= k;
+}
 
 bool type_checker::is_def_eq_args_shallow_first(expr const & t, expr const & s) {
     unsigned d = args_shallow();
@@ -1689,7 +1707,7 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n, optional<ex
             unfold_lazy(t_n, t_origin, true);
             unfold_lazy(s_n, s_origin, true);
         } else {
-            if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
+            if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular() && !small_head(*d_t)) {
                 // Optimization:
                 // We try to check if their arguments are definitionally equal.
                 // If they are, then t_n and s_n must be definitionally equal, and we can
