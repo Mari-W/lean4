@@ -1413,6 +1413,22 @@ static bool small_head(constant_info const & info) {
 bool type_checker::is_def_eq_args_shallow_first(expr const & t, expr const & s) {
     unsigned d = args_shallow();
     if (d == 0) return is_def_eq_args(t, s);
+    if (d < 256) {
+        /* The original order compares the arguments last to first. Reordering changes something only if a deep pair
+           comes before a shallow one in that order. */
+        bool deep = false, reorder = false;
+        for (expr a = t, b = s; is_app(a) && is_app(b); a = app_fn(a), b = app_fn(b)) {
+            expr const & x = app_arg(a);
+            expr const & y = app_arg(b);
+            if (is_eqp(x, y)) continue;
+            if (approx_depth(x) <= d && approx_depth(y) <= d) {
+                if (deep) { reorder = true; break; }
+            } else {
+                deep = true;
+            }
+        }
+        if (!reorder) return is_def_eq_args(t, s);
+    }
     buffer<expr> ts, ss;
     get_app_args(t, ts);
     get_app_args(s, ss);
