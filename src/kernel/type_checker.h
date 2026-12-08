@@ -9,6 +9,8 @@ Author: Leonardo de Moura
 #include <memory>
 #include <utility>
 #include <algorithm>
+#include <vector>
+#include <cstdint>
 #include "runtime/flet.h"
 #include "util/lbool.h"
 #include "util/name_set.h"
@@ -77,6 +79,11 @@ private:
     expr instantiate_rewrite_rhs(rewrite_rule const & rule, levels const & us, unsigned n, expr const * subst);
     /* Whether this checker reads and publishes the cache across declarations (`enable_shared_cache`). */
     bool                      m_shared = false;
+    /* Budget for the argument comparison of the lazy delta step (`LEAN_KERNEL_ARGS_BUDGET`, in heartbeats).
+       The deadline is thread-local in type_checker.cpp, so the class layout stays the same. */
+    bool is_def_eq_args_budgeted(expr const & t, expr const & s, std::vector<expr_pair> * deferred, bool & aborted);
+    bool retry_deferred(std::vector<expr_pair> const & deferred);
+    bool is_def_eq_args_shallow_first(expr const & t, expr const & s);
 
     expr ensure_sort_core(expr e, expr const & s);
     expr ensure_pi_core(expr e, expr const & s);
@@ -140,7 +147,8 @@ private:
     bool succeeded_before(expr const & t, expr const & s) const;
     void cache_success(expr const & t, expr const & s);
     reduction_status lazy_delta_reduction_step(expr & t_n, expr & s_n, optional<expr> * t_origin = nullptr,
-                                               optional<expr> * s_origin = nullptr);
+                                               optional<expr> * s_origin = nullptr,
+                                               std::vector<expr_pair> * deferred = nullptr);
     lbool lazy_delta_reduction(expr & t_n, expr & s_n, optional<expr> & t_origin, optional<expr> & s_origin);
     bool lazy_delta_proj_reduction(expr & t_n, expr & s_n, name const & sname, nat const & idx);
     bool is_def_eq_core(expr const & t, expr const & s);

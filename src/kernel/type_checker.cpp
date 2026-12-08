@@ -11,6 +11,7 @@ Author: Leonardo de Moura
 #include <climits>
 #include <cstdlib>
 #include "runtime/interrupt.h"
+#include "runtime/alloc.h"
 #include "runtime/sstream.h"
 #include "runtime/flet.h"
 #include "util/lbool.h"
@@ -25,6 +26,30 @@ Author: Leonardo de Moura
 #include "kernel/inductive.h"
 
 namespace lean {
+struct args_budget_exception { uint64_t m_deadline; };
+
+static uint64_t args_budget() {
+    static uint64_t b = [] {
+        char const * p = getenv("LEAN_KERNEL_ARGS_BUDGET");
+        return p ? static_cast<uint64_t>(strtoull(p, nullptr, 10)) : 0;
+    }();
+    return b;
+}
+
+/* The heartbeat count at which the innermost running budget that ends first runs out. */
+LEAN_THREAD_VALUE(uint64_t, g_args_deadline, UINT64_MAX);
+
+/* LEAN_KERNEL_ARGS_BUDGET_LOG=<file>: one line per abort, per success after an abort and per retry. */
+static FILE * args_budget_log() {
+    static FILE * f = [] { char const * p = getenv("LEAN_KERNEL_ARGS_BUDGET_LOG"); return p ? fopen(p, "a") : nullptr; }();
+    return f;
+}
+
+static inline void check_args_budget() {
+    if (g_args_deadline != UINT64_MAX && get_num_heartbeats() > g_args_deadline)
+        throw args_budget_exception{g_args_deadline};
+}
+
 static name * g_kernel_fresh = nullptr;
 static expr * g_dont_care    = nullptr;
 static name * g_bool_true    = nullptr;
@@ -941,6 +966,7 @@ static bool is_let_fvar(local_ctx const & lctx, expr const & e) {
 expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
     scope_rec_depth guard;
     check_system("type checker: whnf", /* do_check_interrupted */ true);
+    check_args_budget();
 
     // handle easy cases
     switch (e.kind()) {
@@ -1340,6 +1366,109 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
     return l_undef; // This is not an "easy case"
 }
 
+/* E15 experiment: a budget for the argument comparison of the lazy delta step.
+   With `LEAN_KERNEL_ARGS_BUDGET=<n>` the comparison of the arguments of two applications of the same
+   head stops after `n` heartbeats. The step then unfolds both heads, as it does after a failed
+   comparison, and remembers the pair. If the unfolding path does not show the terms equal, the
+   remembered comparisons run again without this budget, so the answer is the one the kernel gives
+   without the budget. */
+/* E15 experiment: `LEAN_KERNEL_ARGS_SHALLOW=<d>` makes the argument comparison of the lazy delta step compare the
+   argument pairs whose two sides both have approximate depth at most `d` first, and the others afterwards,
+   last to first as before. If all pairs are equal the answer is the same in every order. */
+static unsigned args_shallow() {
+    static unsigned d = [] {
+        char const * p = getenv("LEAN_KERNEL_ARGS_SHALLOW");
+        return p ? static_cast<unsigned>(atoi(p)) : 0u;
+    }();
+    return d;
+}
+
+static inline unsigned approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
+
+bool type_checker::is_def_eq_args_shallow_first(expr const & t, expr const & s) {
+    unsigned d = args_shallow();
+    if (d == 0) return is_def_eq_args(t, s);
+    buffer<expr> ts, ss;
+    get_app_args(t, ts);
+    get_app_args(s, ss);
+    if (ts.size() != ss.size()) return false;
+    if (d >= 256) {
+        /* all pairs in increasing order of the larger approximate depth of the two sides, ties last to first */
+        buffer<std::pair<unsigned, unsigned>> order;
+        for (unsigned i = ts.size(); i-- > 0;)
+            if (!is_eqp(ts[i], ss[i]))
+                order.push_back(mk_pair(std::max(approx_depth(ts[i]), approx_depth(ss[i])), ts.size() - 1 - i));
+        std::stable_sort(order.begin(), order.end(),
+                         [](std::pair<unsigned, unsigned> const & a, std::pair<unsigned, unsigned> const & b) { return a.first < b.first; });
+        for (auto const & o : order) {
+            unsigned i = ts.size() - 1 - o.second;
+            if (!is_def_eq(ts[i], ss[i]))
+                return false;
+        }
+        return true;
+    }
+    buffer<bool> done;
+    done.resize(ts.size(), false);
+    for (unsigned i = ts.size(); i-- > 0;) {
+        if (!is_eqp(ts[i], ss[i]) && approx_depth(ts[i]) <= d && approx_depth(ss[i]) <= d) {
+            if (!is_def_eq(ts[i], ss[i]))
+                return false;
+            done[i] = true;
+        }
+    }
+    for (unsigned i = ts.size(); i-- > 0;) {
+        if (!done[i] && !is_def_eq(ts[i], ss[i]))
+            return false;
+    }
+    return true;
+}
+
+bool type_checker::is_def_eq_args_budgeted(expr const & t, expr const & s, std::vector<expr_pair> * deferred, bool & aborted) {
+    aborted = false;
+    uint64_t b = deferred ? args_budget() : 0;
+    uint64_t mine = b ? get_num_heartbeats() + b : UINT64_MAX;
+    if (mine >= g_args_deadline) {
+        if (b)
+            if (FILE * f = args_budget_log())
+                fprintf(f, "nested\t%s\t%llu\n", (sstream() << const_name(get_app_fn(t))).str().c_str(), (unsigned long long)get_num_heartbeats());
+    }
+    if (mine >= g_args_deadline)
+        return is_def_eq(const_levels(get_app_fn(t)), const_levels(get_app_fn(s))) && is_def_eq_args_shallow_first(t, s);
+    try {
+        flet<uint64_t> set(g_args_deadline, mine);
+        uint64_t h0 = get_num_heartbeats();
+        bool ok = is_def_eq(const_levels(get_app_fn(t)), const_levels(get_app_fn(s))) && is_def_eq_args_shallow_first(t, s);
+        if (FILE * f = args_budget_log())
+            if (get_num_heartbeats() - h0 > b / 2)
+                fprintf(f, "long\t%s\t%d\t%llu\t%llu\n", (sstream() << const_name(get_app_fn(t))).str().c_str(), ok ? 1 : 0,
+                        (unsigned long long)h0, (unsigned long long)(get_num_heartbeats() - h0));
+        return ok;
+    } catch (args_budget_exception & ex) {
+        if (ex.m_deadline != mine)
+            throw;
+        deferred->push_back(mk_pair(t, s));
+        aborted = true;
+        if (FILE * f = args_budget_log())
+            fprintf(f, "abort\t%s\t%llu\n", (sstream() << const_name(get_app_fn(t))).str().c_str(), (unsigned long long)get_num_heartbeats());
+        return false;
+    }
+}
+
+bool type_checker::retry_deferred(std::vector<expr_pair> const & deferred) {
+    for (expr_pair const & p : deferred) {
+        uint64_t h0 = get_num_heartbeats();
+        bool ok = is_def_eq(const_levels(get_app_fn(p.first)), const_levels(get_app_fn(p.second))) &&
+            is_def_eq_args(p.first, p.second);
+        if (FILE * f = args_budget_log())
+            fprintf(f, "retry\t%s\t%d\t%llu\n", (sstream() << const_name(get_app_fn(p.first))).str().c_str(), ok ? 1 : 0,
+                    (unsigned long long)(get_num_heartbeats() - h0));
+        if (ok)
+            return true;
+        cache_failure(p.first, p.second);
+    }
+    return false;
+}
+
 /** \brief Return true if arguments of \c t are definitionally equal to arguments of \c s.
     This method is used to implement an optimization in the method \c is_def_eq. */
 bool type_checker::is_def_eq_args(expr t, expr s) {
@@ -1515,7 +1644,7 @@ void type_checker::unfold_lazy(expr & e, optional<expr> * origin, bool rules) {
 
      \remark t_n, s_n and cs are updated. */
 auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n, optional<expr> * t_origin,
-                                             optional<expr> * s_origin) -> reduction_status {
+                                             optional<expr> * s_origin, std::vector<expr_pair> * deferred) -> reduction_status {
     auto d_t = is_delta(t_n);
     auto d_s = is_delta(s_n);
     unsigned policy = m_rules.has_before_delta() ? before_delta_policy() : 2;
@@ -1566,10 +1695,10 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n, optional<ex
                 // If they are, then t_n and s_n must be definitionally equal, and we can
                 // skip the delta-reduction step.
                 if (!failed_before(t_n, s_n)) {
-                    if (is_def_eq(const_levels(get_app_fn(t_n)), const_levels(get_app_fn(s_n))) &&
-                        is_def_eq_args(t_n, s_n)) {
+                    bool aborted;
+                    if (is_def_eq_args_budgeted(t_n, s_n, deferred, aborted)) {
                         return reduction_status::DefEqual;
-                    } else {
+                    } else if (!aborted) {
                         cache_failure(t_n, s_n);
                     }
                 }
@@ -1627,25 +1756,35 @@ lbool type_checker::is_def_eq_offset(expr const & t, expr const & s) {
 /** \remark t_n, s_n are updated. */
 lbool type_checker::lazy_delta_reduction(expr & t_n, expr & s_n, optional<expr> & t_origin,
                                          optional<expr> & s_origin) {
+    std::vector<expr_pair> deferred;
+    auto finish = [&](lbool r) {
+        if (!deferred.empty())
+            if (FILE * f = args_budget_log())
+                fprintf(f, "finish\t%d\t%zu\t%llu\n", r == l_true ? 1 : (r == l_false ? 0 : 2), deferred.size(),
+                        (unsigned long long)get_num_heartbeats());
+        if (r != l_true && !deferred.empty() && retry_deferred(deferred))
+            return l_true;
+        return r;
+    };
     while (true) {
         note_rewrite_origin(t_n, t_origin);
         note_rewrite_origin(s_n, s_origin);
         lbool r = is_def_eq_offset(t_n, s_n);
-        if (r != l_undef) return r;
+        if (r != l_undef) return finish(r);
 
         if ((!has_fvar(t_n) && !has_fvar(s_n)) || m_eager_reduce) {
             if (auto t_v = reduce_nat(t_n)) {
-                return to_lbool(is_def_eq_core(*t_v, s_n));
+                return finish(to_lbool(is_def_eq_core(*t_v, s_n)));
             } else if (auto s_v = reduce_nat(s_n)) {
-                return to_lbool(is_def_eq_core(t_n, *s_v));
+                return finish(to_lbool(is_def_eq_core(t_n, *s_v)));
             }
         }
 
-        switch (lazy_delta_reduction_step(t_n, s_n, &t_origin, &s_origin)) {
+        switch (lazy_delta_reduction_step(t_n, s_n, &t_origin, &s_origin, &deferred)) {
         case reduction_status::Continue:   break;
-        case reduction_status::DefUnknown: return l_undef;
-        case reduction_status::DefEqual:   return l_true;
-        case reduction_status::DefDiff:    return l_false;
+        case reduction_status::DefUnknown: return finish(l_undef);
+        case reduction_status::DefEqual:   return finish(l_true);
+        case reduction_status::DefDiff:    return finish(l_false);
         }
     }
 }
@@ -1658,12 +1797,15 @@ kernel since it does not have access to reducibility annotations.
 The approach used here is more complicated, but it is also more powerful.
 */
 bool type_checker::lazy_delta_proj_reduction(expr & t_n, expr & s_n, name const & sname, nat const & idx) {
+    std::vector<expr_pair> deferred;
     while (true) {
-        switch (lazy_delta_reduction_step(t_n, s_n)) {
+        switch (lazy_delta_reduction_step(t_n, s_n, nullptr, nullptr, &deferred)) {
         case reduction_status::Continue:   break;
         case reduction_status::DefEqual:   return true;
         case reduction_status::DefUnknown:
         case reduction_status::DefDiff:
+            if (!deferred.empty() && retry_deferred(deferred))
+                return true;
             unsigned i;
             if (to_proj_idx(idx, i)) {
                 if (auto t = reduce_proj_core(t_n, sname, i)) {
@@ -1709,6 +1851,7 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
     scope_rec_depth guard;
     TC_DIAG(2);
     check_system("is_definitionally_equal", /* do_check_interrupted */ true);
+    check_args_budget();
     lbool r = quick_is_def_eq(t, s);
     if (r != l_undef) return r == l_true;
 
