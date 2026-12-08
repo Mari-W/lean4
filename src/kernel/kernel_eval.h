@@ -10,7 +10,8 @@ Author: Marius Weidner
 namespace lean {
 class type_checker;
 /* `LEAN_KERNEL_EVAL`: 0 (default) off, 1 the evaluator below decides closed conversions against a
-   `Bool` constructor or a `Nat` literal before the lazy checker tries them. */
+   `Bool` constructor or a `Nat` literal before the lazy checker tries them, 2 the same machine
+   with every argument forced when a λ binds it (call by value). */
 unsigned kernel_eval_mode();
 /* Evaluate the closed term `e` with an environment machine (call by need, closures instead of
    substitution) and return its value if that is a constructor without arguments or a `Nat` literal.

@@ -717,12 +717,14 @@ public:
             }
             case expr_kind::Lambda:
                 if (st.empty()) return vref(new clos_v(e, env));
+                /* `LEAN_KERNEL_EVAL=2`: call by value, every argument is forced when it is bound */
+                if (kernel_eval_mode() == 2) st.back() = force(st.back());
                 env = vref(new env_node(std::move(st.back()), env));
                 st.pop_back();
                 e = binding_body(e);
                 continue;
             case expr_kind::Let:
-                env = vref(new env_node(mk_thunk(let_value(e), env), env));
+                env = vref(new env_node(kernel_eval_mode() == 2 ? force(mk_thunk(let_value(e), env)) : mk_thunk(let_value(e), env), env));
                 e = let_body(e);
                 continue;
             case expr_kind::MData:
